@@ -148,6 +148,7 @@ async def merchant(
     handler_status: int = 200,
     throws: bool = False,
     request_pricing: bool = False,
+    repeat_headers: bool = False,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, PaymentPayload]]:
     # Only platform HTTP is simulated. Registration, matching, settlement ordering,
     # receipts and the application dispatch use the actual upstream middleware.
@@ -176,7 +177,11 @@ async def merchant(
             assert "x-api-key" not in request.headers
             if throws:
                 raise ValueError("Application failed after payment")
-            return JSONResponse({"paid": True}, status_code=handler_status)
+            result = JSONResponse({"paid": True}, status_code=handler_status)
+            if repeat_headers:
+                result.set_cookie("one", "1")
+                result.set_cookie("two", "2")
+            return result
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app, raise_app_exceptions=False),
@@ -201,6 +206,30 @@ def payment_headers(payment: PaymentPayload) -> dict[str, str]:
             payment.model_dump_json(by_alias=True, exclude_none=True).encode()
         ).decode()
     }
+
+
+async def test_authorized_seller_preserves_repeated_response_headers() -> None:
+    platform = FlowPlatform()
+    async with merchant(
+        platform, flow="authorization", request_pricing=True, repeat_headers=True
+    ) as (client, payment):
+        response = await client.get("/paid", headers=payment_headers(payment))
+    assert response.status_code == 200
+    assert [cookie.split(";")[0] for cookie in response.headers.get_list("set-cookie")] == [
+        "one=1",
+        "two=2",
+    ]
+
+
+async def test_seller_reports_permit2_allowance_without_delivery() -> None:
+    platform = FlowPlatform()
+    platform.verification = httpx.Response(
+        412, json={"isValid": False, "invalidReason": "permit2_allowance_required"}
+    )
+    async with merchant(platform, flow="authorization", request_pricing=True) as (client, payment):
+        response = await client.get("/paid", headers=payment_headers(payment))
+    assert response.status_code == 412
+    assert platform.events == ["verify"]
 
 
 @pytest.mark.parametrize(

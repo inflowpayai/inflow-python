@@ -182,6 +182,29 @@ async def test_siwx_rejects_invalid_proofs_without_handler(fault: str) -> None:
         assert not platform.events
 
 
+async def test_siwx_accepts_checksum_signature_with_lowercase_wire_address() -> None:
+    platform = FlowPlatform()
+    storage = NonceStorage()
+    storage.record_payment("/report", WALLET.address)
+    async with (
+        merchant(platform, storage, dynamic=True) as app,
+        external_buyer() as buyer,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=ORIGIN) as client,
+    ):
+        challenge = await client.get("/report")
+        required = decode_payment_required_header(challenge.headers["payment-required"])
+        headers = await x402HTTPClient(buyer).handle_payment_required(required, ORIGIN + "/report")
+        assert headers
+        proof = parse_siwx_header(headers["sign-in-with-x"])
+        assert proof.address != proof.address.lower()
+        proof.address = proof.address.lower()
+        response = await client.get(
+            "/report", headers={"sign-in-with-x": encode_siwx_header(proof)}
+        )
+        assert response.status_code == 200
+        assert platform.events == ["handler"]
+
+
 @pytest.mark.parametrize("success", [False, True])
 async def test_only_successful_settlement_records_wallet_access(success: bool) -> None:
     platform = FlowPlatform()
