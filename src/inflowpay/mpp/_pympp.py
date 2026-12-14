@@ -51,7 +51,6 @@ class _WireChallenge(Challenge):
 def to_pympp_challenge(value: WireObject) -> Challenge:
     # Parse only at this boundary; the wire object retains extensions that pympp cannot represent.
     validate_challenge(value)
-    # pympp #431 normalizes explicit Authorization/empty before payment methods see it.
     _validate_credential_header(value)
     parsed = Challenge.from_www_authenticate(render_challenge_header(value))
     return _WireChallenge(

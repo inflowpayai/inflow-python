@@ -155,6 +155,88 @@ async def test_framework_roundtrip(requires_auth: bool) -> None:
     assert platform.closed
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_body_binding_preserves_the_digest_to_the_platform(legacy: bool) -> None:
+    platform = Platform()
+    async with await Seller.create(options(platform)) as seller:
+        app = FastAPI()
+        engine = Mpp(methods=[seller], realm="seller.example", secret_key="test-only-secret")
+
+        @app.post("/paid")
+        @pay(engine.charge(digest=True, **seller.charge_request(TERMS)))
+        async def paid(request: Request, credential: Credential, receipt: Receipt) -> JSONResponse:
+            return JSONResponse({"ok": True})
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="https://seller.example"
+        ) as client:
+            body = b'{"quantity":1}'
+            challenge_response = await client.post("/paid", content=body)
+            challenge = Challenge.from_www_authenticate(
+                challenge_response.headers["www-authenticate"]
+            )
+            assert challenge.digest is not None and challenge.digest.startswith("sha-256=:")
+            if legacy:
+                # Model an outstanding challenge issued before RFC 9530 formatting.
+                legacy_digest = challenge.digest.replace("=:", "=", 1).removesuffix(":")
+                challenge = Challenge.create(
+                    secret_key="test-only-secret",
+                    realm=challenge.realm,
+                    method=challenge.method,
+                    intent=challenge.intent,
+                    request=challenge.request,
+                    expires=challenge.expires,
+                    digest=legacy_digest,
+                    meta=challenge.opaque,
+                )
+            credential = Credential(
+                challenge=challenge.to_echo(), payload={"transactionId": ID}
+            ).to_authorization()
+            headers = {"Authorization": credential}
+            denied = await client.post("/paid", content=b'{"quantity":2}', headers=headers)
+            assert denied.status_code == 402
+            assert [r.url.path for r in platform.requests] == ["/v1/mpp/config"]
+            accepted = await client.post("/paid", content=body, headers=headers)
+            assert accepted.status_code == 200
+            for request in platform.requests[1:]:
+                assert json.loads(request.content)["credential"]["challenge"]["digest"] == (
+                    challenge.digest
+                )
+
+
+async def test_seller_can_rotate_the_challenge_key_and_require_https() -> None:
+    platform = Platform()
+    async with await Seller.create(options(platform)) as seller:
+        app = FastAPI()
+        previous_key, current_key = "old-test-key", "new-test-key"
+        engine = Mpp(
+            methods=[seller], realm="seller.example", secret_key=previous_key, require_https=True
+        )
+
+        @app.get("/paid")
+        @pay(engine.charge(**seller.charge_request(TERMS)))
+        async def paid(request: Request, credential: Credential, receipt: Receipt) -> JSONResponse:
+            return JSONResponse({"ok": True})
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="https://seller.example"
+        ) as client:
+            assert (await client.get("http://seller.example/paid")).status_code == 400
+            previous = await credential_for(client)
+            engine.secret_keys = [current_key, previous_key]
+            fresh = await client.get("/paid")
+            challenge = Challenge.from_www_authenticate(fresh.headers["www-authenticate"])
+            assert challenge.verify(current_key, "seller.example")
+            assert not challenge.verify(previous_key, "seller.example")
+            assert (
+                await client.get("/paid", headers={"Authorization": previous})
+            ).status_code == 200
+            engine.secret_keys = [current_key]
+            assert (
+                await client.get("/paid", headers={"Authorization": previous})
+            ).status_code == 402
+
+
 async def test_framework_preserves_pending_problem_with_upstream_402() -> None:
     platform = Platform()
     problem = {

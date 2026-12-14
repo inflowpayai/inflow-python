@@ -1,7 +1,6 @@
 import asyncio
 import json
 from collections.abc import Sequence
-from dataclasses import replace
 
 import httpx
 import pytest
@@ -23,25 +22,9 @@ def test_invalid_wire_header_is_rejected_before_native_conversion(header: str | 
         to_pympp_challenge({**WIRE, "header": header})
 
 
-async def test_invalid_native_header_cannot_start_payment() -> None:
-    calls: list[httpx.Request] = []
-
-    def platform(request: httpx.Request) -> httpx.Response:
-        calls.append(request)
-        return httpx.Response(500)
-
-    async with BuyerMethod(
-        ClientOptions(api_key="test", transport=httpx.MockTransport(platform))
-    ) as buyer:
-        challenge = replace(to_pympp_challenge(WIRE), header="X-Payment")
-        assert not buyer._accepts(challenge)
-        with pytest.raises(MppCodecError, match="header"):
-            await buyer.create_credential(CredentialParams(challenge=challenge))
-    assert calls == []
-
-
+@pytest.mark.parametrize("header", ["Authorization", "", "X-Payment"])
 @pytest.mark.parametrize("valid_alternative", [False, True])
-async def test_native_transport_skips_custom_header(valid_alternative: bool) -> None:
+async def test_native_transport_skips_invalid_header(valid_alternative: bool, header: str) -> None:
     payments: list[str] = []
 
     def platform(request: httpx.Request) -> httpx.Response:
@@ -56,7 +39,7 @@ async def test_native_transport_skips_custom_header(valid_alternative: bool) -> 
         headers = [
             (
                 "www-authenticate",
-                render_challenge_header({**WIRE, "id": "invalid", "header": "X-Payment"}),
+                render_challenge_header({**WIRE, "id": "invalid", "header": header}),
             )
         ]
         if valid_alternative:

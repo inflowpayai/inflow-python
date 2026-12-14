@@ -232,7 +232,9 @@ async def test_protected_route(outcome: str) -> None:
     async with await Seller.create(options(transport), method="stripe") as seller:
         app = FastAPI()
         delivered = []
-        terms = seller.stripe_request({"amount": "1.25", "externalId": "order"})
+        terms = seller.stripe_request(
+            {"amount": "1.25", "externalId": "order", "metadata": {"product": "reports"}}
+        )
 
         @app.get("/paid")
         @pay(
@@ -309,6 +311,16 @@ async def test_protected_route(outcome: str) -> None:
                 wire = json.loads(transport.requests[1].content)["credential"]
                 assert wire["source"] == ""
                 assert wire["payload"]["spt"] == "spt_test"
+                for request in transport.requests[1:]:
+                    stripe_request = decode(
+                        json.loads(request.content)["credential"]["challenge"]["request"]
+                    )
+                    assert isinstance(stripe_request, dict)
+                    assert stripe_request["methodDetails"] == {
+                        "networkId": "profile_test",
+                        "paymentMethodTypes": ["card", "link"],
+                        "metadata": {"product": "reports"},
+                    }
             else:
                 assert "payment-receipt" not in response.headers
             expected = (

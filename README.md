@@ -390,25 +390,29 @@ unknown outcome as permission to pay again.
 
 ### MCP tools
 
-Install `inflowpay[mpp,mcp]` and pass the same Buyer method to pympp's
-`McpClient`. It wraps an initialized MCP session; your application owns that
-session and its connection.
+Install `inflowpay[mpp,mcp]` and pass the same Buyer method to
+`inflowpay.mpp.mcp.call_tool`. Your application owns the initialized MCP session
+and its connection.
 
 ```python
-from mpp.extensions.mcp import McpClient
+from inflowpay.mpp.mcp import call_tool
 
 # Inside the Buyer method and initialized session's lifetimes:
-client = McpClient(session, methods=[method])
-result = await client.call_tool("premium_tool", {"query": "example"})
+result = await call_tool(session, "premium_tool", {"query": "example"}, methods=[method])
 ```
 
 pympp handles the payment-required tool error, obtains a credential from the
-Buyer method, and retries the tool once with payment metadata. InFlow charge,
+Buyer method, and retries the tool with payment metadata. InFlow charge,
 Tempo charge, and InFlow subscription methods use the same platform flow as HTTP.
 The subscription method's configured `subscription_id` determines whether it
 purchases a subscription or authorizes an existing one. The HTTP helper's retry
-setting does not configure MCP; pympp's MCP wrapper performs its own single retry.
-See the MCP receipt limitation below before relying on receipt metadata.
+setting does not configure MCP. The InFlow helper allows pympp to resend the same
+credential for the same challenge, up to pympp's three paid calls, but it does not
+start another payment for a replacement challenge. If the outcome is unknown,
+reconcile the first payment before trying again. Applications using pympp's
+`McpClient` directly get its retry policy instead; see
+[pympp #541](https://github.com/tempoxyz/pympp/issues/541).
+Read the receipt from `result.receipt`; it preserves receipt extensions.
 
 ## MPP Seller
 
@@ -528,12 +532,9 @@ subscription and session Seller APIs are not provided.
 ### Credential header selection
 
 Payment challenges select `Authorization` by omitting `header`, or select
-`Payment-Authorization` explicitly. `to_pympp_challenge` rejects other explicit
-values before native conversion, and the buyer rejects unsupported values still
-present in a native challenge before requesting payment. pympp normalizes explicit
-`Authorization` and empty values to omission, so automatic HTTP calls cannot reject
-those values after parsing. [Upstream issue #431](https://github.com/tempoxyz/pympp/issues/431)
-tracks that limitation; custom fields such as `X-Payment` are rejected by the buyer.
+`Payment-Authorization` explicitly. The wire converter and pympp's HTTP client
+reject other explicit values, including `Authorization`, an empty string, and
+custom header names, before requesting payment.
 
 ### Wire values and request validation
 
@@ -673,9 +674,21 @@ use decimal USD amounts, converted to cents by their existing helpers.
 Request bodies are not read for pricing unless `needs_request_body=True` is passed
 to `priced`. Then `request.body` contains the bytes and the framework handler can
 still read them. Apply request-size limits in your application. Body access alone
-does not bind a challenge to the body; use pympp's `body` route option when needed.
+does not bind a challenge to the body. For a POST whose inputs must stay the same
+between quote and payment, configure the paid route with
+`@pay(payments.charge(digest=True))`. The buyer must send the same body bytes on the
+paid call; equivalent JSON with different whitespace is a different body.
 Callback errors prevent payment processing and propagate through pympp. Keep the
 Seller open for the lifetime of the application.
+
+### Rotate a Seller secret and require HTTPS
+
+Use `Mpp(..., secret_key=[current_key, previous_key], require_https=True)` to
+issue new challenges with the current key, accept outstanding challenges signed
+with the previous key, and reject plain HTTP. Remove the previous key after its
+outstanding challenges expire. Configure the application or trusted reverse
+proxy so the Seller sees the original HTTPS scheme. These options belong to the
+Seller application; they do not change the InFlow API key.
 
 ## Migrating from InFlow Python 0.3
 
