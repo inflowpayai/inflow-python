@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -14,8 +15,8 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ErrorData
 from mpp import Challenge
 from mpp.errors import PaymentOutcomeUnknownError
-from mpp.extensions.mcp import McpClient
-from mpp.extensions.mcp.constants import META_CREDENTIAL
+from mpp.extensions.mcp import McpToolResult
+from mpp.extensions.mcp.constants import META_CREDENTIAL, META_RECEIPT
 from mpp.runtime import CredentialParams, PaymentRuntime
 
 from inflowpay import ClientOptions, InflowApiError
@@ -35,6 +36,7 @@ from inflowpay.mpp.buyer import (
     MppPaymentTimeoutError,
     payment_transport,
 )
+from inflowpay.mpp.mcp import call_tool
 from mpp_support import create_credential
 
 
@@ -847,7 +849,7 @@ async def test_pympp_over_two_real_http_origins(kind: str, outcome: str) -> None
 
 
 @pytest.mark.parametrize("kind", ["charge", "subscription", "access", "tempo"])
-@pytest.mark.parametrize("outcome", ["success", "platform-failure", "retry-failure"])
+@pytest.mark.parametrize("outcome", ["success", "platform-failure", "retry-failure", "fresh"])
 async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
     challenge = subscription() if kind in ("subscription", "access") else to_pympp_challenge(WIRE)
     if kind == "tempo":
@@ -856,15 +858,30 @@ async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
     calls: list[WireObject] = []
     paths: list[str] = []
     original_meta: WireObject = {"application": "test"}
+    receipt: WireObject = {
+        "status": "success",
+        "challengeId": challenge.id,
+        "method": challenge.method,
+        "timestamp": "2026-11-01T00:00:00Z",
+        "subscriptionId": ID,
+        "custom": "retained",
+    }
 
     class Session:
         # The session supplies tool results; matching, conversion and payment retry are real pympp.
         async def call_tool(
-            self, name: str, arguments: WireObject | None, *, meta: WireObject
+            self,
+            name: str,
+            arguments: WireObject | None = None,
+            *,
+            meta: WireObject | None = None,
+            read_timeout_seconds: timedelta | None = None,
         ) -> CallToolResult:
             assert name == "premium_tool" and arguments == {"query": "example"}
+            assert meta is not None
+            assert read_timeout_seconds == timedelta(seconds=2)
             calls.append(deepcopy(meta))
-            if len(calls) == 1 or outcome == "retry-failure":
+            if len(calls) == 1 or outcome in ("retry-failure", "fresh"):
                 raise McpError(
                     ErrorData(
                         code=-32042,
@@ -872,7 +889,9 @@ async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
                         data={
                             "challenges": [
                                 {
-                                    "id": challenge.id,
+                                    "id": "replacement"
+                                    if outcome == "fresh" and len(calls) > 1
+                                    else challenge.id,
                                     "realm": challenge.realm,
                                     "method": challenge.method,
                                     "intent": challenge.intent,
@@ -882,7 +901,9 @@ async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
                         },
                     )
                 )
-            return CallToolResult(content=[])
+            return CallToolResult(content=[], _meta=receipt_meta)
+
+    receipt_meta = {META_RECEIPT: receipt}
 
     def platform(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
@@ -897,25 +918,97 @@ async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
         intent=challenge.intent,
         subscription_id=ID if kind == "access" else None,
     ) as buyer:
-        client = McpClient(Session(), methods=[buyer])
+
+        async def pay() -> McpToolResult:
+            return await call_tool(
+                Session(),
+                "premium_tool",
+                {"query": "example"},
+                methods=[buyer],
+                meta=original_meta,
+                timeout=2,
+            )
+
         if outcome == "success":
-            assert (
-                await client.call_tool("premium_tool", {"query": "example"}, meta=original_meta)
-            ).receipt is None
+            result = await pay()
+            assert result.receipt is not None and result.receipt.to_dict() == receipt
         else:
             with pytest.raises(
                 MppPaymentFailedError
                 if outcome == "platform-failure"
                 else PaymentOutcomeUnknownError
-            ):
-                await client.call_tool("premium_tool", {"query": "example"}, meta=original_meta)
+            ) as error:
+                await pay()
+            if outcome == "fresh":
+                assert isinstance(error.value.__cause__, McpError)
     assert paths == [
         f"/v1/subscriptions/{ID}/authorize" if kind == "access" else "/v1/transactions/mpp"
     ]
-    assert len(calls) == (1 if outcome == "platform-failure" else 2)
-    if len(calls) == 2:
+    assert len(calls) == {"platform-failure": 1, "retry-failure": 4}.get(outcome, 2)
+    if len(calls) > 1:
         credential = calls[1][META_CREDENTIAL]
         assert isinstance(credential, dict)
         assert credential["source"] == "did:inflow:buyer"
         assert credential["payload"] == {"transactionId": "transaction"}
+        assert all(call[META_CREDENTIAL] == credential for call in calls[1:])
     assert original_meta == {"application": "test"}
+
+
+async def test_mcp_guard_tracks_selected_credential_per_call() -> None:
+    calls: dict[str, list[WireObject]] = {"same": [], "fresh": []}
+    paths: list[str] = []
+    both_paid = asyncio.Event()
+    charge = {**WIRE, "request": {"amount": "1", "currency": "USD"}}
+    free = {
+        **charge,
+        "id": "untrusted",
+        "method": "tempo",
+        "request": {"amount": "0", "currency": "0x" + "1" * 40},
+    }
+
+    class Session:
+        async def call_tool(
+            self,
+            name: str,
+            arguments: WireObject | None = None,
+            *,
+            meta: WireObject | None = None,
+            read_timeout_seconds: timedelta | None = None,
+        ) -> CallToolResult:
+            assert read_timeout_seconds is None
+            sent = calls[name]
+            sent.append(deepcopy(meta or {}))
+            if len(sent) == 1:
+                offers = [free, {**charge, "id": name}]
+            elif len(sent) == 2:
+                if all(len(history) >= 2 for history in calls.values()):
+                    both_paid.set()
+                await asyncio.wait_for(both_paid.wait(), 2)
+                # Keep the ID but change bound terms: an ID match alone is insufficient.
+                terms = charge["request"] if name == "same" else {"amount": "2", "currency": "USD"}
+                offers = [{**charge, "id": name, "request": terms, "description": "Updated"}]
+            else:
+                return CallToolResult(content=[])
+            raise McpError(
+                ErrorData(code=-32042, message="Payment required", data={"challenges": offers})
+            )
+
+    def platform(request: httpx.Request) -> httpx.Response:
+        challenge = json.loads(request.content)["challenge"]
+        paths.append(challenge["id"])
+        return httpx.Response(200, json=ready(challenge))
+
+    session = Session()
+    options = ClientOptions(transport=httpx.MockTransport(platform))
+    async with BuyerMethod(options) as buyer, BuyerMethod(options, method="tempo") as tempo:
+
+        async def replacement() -> None:
+            with pytest.raises(PaymentOutcomeUnknownError) as error:
+                await call_tool(session, "fresh", methods=[buyer, tempo])
+            assert isinstance(error.value.__cause__, McpError)
+
+        await asyncio.gather(call_tool(session, "same", methods=[buyer, tempo]), replacement())
+
+    assert sorted(paths) == ["fresh", "same"]
+    assert calls["same"][1][META_CREDENTIAL] == calls["same"][2][META_CREDENTIAL]
+    assert len(calls["fresh"]) == 2

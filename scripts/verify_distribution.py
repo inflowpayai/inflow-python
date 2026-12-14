@@ -24,7 +24,7 @@ import sys
 import inflowpay
 assert not any(name in sys.modules for name in
                ('mpp', 'x402', 'fastapi', 'mcp', 'web3', 'cryptography'))
-from mpp.extensions.mcp import McpClient
+from inflowpay.mpp.mcp import call_tool
 from x402.http.middleware.fastapi import payment_middleware
 from x402.mechanisms.evm.exact import ExactEvmClientScheme
 from x402.mechanisms.svm.exact import ExactSvmClientScheme
@@ -239,9 +239,6 @@ def main() -> None:
             check=True,
         )
         subprocess.run([str(python), "-I", "-c", OPTIONAL_CONSUMER], cwd=temporary, check=True)
-        subprocess.run(
-            ["uv", "pip", "install", "--python", str(python), "uvicorn==0.52.4"], check=True
-        )
         subprocess.run(["uv", "pip", "check", "--python", str(python)], check=True)
         shutil.copytree(
             repository / "examples",
