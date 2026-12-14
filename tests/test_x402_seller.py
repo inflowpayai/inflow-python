@@ -2,10 +2,11 @@ import asyncio
 import base64
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -595,8 +596,10 @@ async def test_metered_fastapi_route_preserves_authorized_maximum() -> None:
         await Facilitator.create(platform.options()) as facilitator,
     ):
         resource = x402ResourceServer(facilitator)
+        for entry in await seller.scheme_registrations(schemes=["exact"]):
+            resource.register("eip155:8453", entry["server"])
         for entry in await seller.scheme_registrations(schemes=["upto"]):
-            resource.register(entry["network"], entry["server"])
+            resource.register("eip155:*", entry["server"])
         route = await seller.route("$1", schemes=["upto"])
         app = FastAPI()
         app.middleware("http")(payment_middleware({"GET /paid": route}, resource))
@@ -633,6 +636,55 @@ async def test_metered_fastapi_route_preserves_authorized_maximum() -> None:
         assert sent[1]["paymentPayload"]["accepted"]["amount"] == "1000000"
         assert sent[0]["paymentPayload"]["extensions"] == sent[1]["paymentPayload"]["extensions"]
         assert not any("override" in name for name in response.headers)
+
+
+async def test_mcp_settlement_failure_reports_the_selected_offer_network() -> None:
+    from x402.mcp.constants import MCP_PAYMENT_META_KEY, MCP_PAYMENT_RESPONSE_META_KEY
+    from x402.mcp.server_async import PaymentWrapperConfig, create_payment_wrapper
+    from x402.mcp.types import MCPToolContext, MCPToolResult
+
+    platform = Platform()
+    platform.settlement = {"success": False, "transaction": "", "errorReason": "declined"}
+    async with (
+        await Seller.create(platform.options()) as seller,
+        await Facilitator.create(platform.options()) as facilitator,
+    ):
+        resource = x402ResourceServer(facilitator)
+        for entry in await seller.scheme_registrations():
+            resource.register(entry["network"], entry["server"])
+        route = await seller.route("$1")
+        app = FastAPI()
+        app.middleware("http")(payment_middleware({"GET /paid": route}, resource))
+
+        @app.get("/paid")
+        async def paid() -> dict[str, bool]:
+            return {"ok": True}
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="https://seller.test"
+        ) as client:
+            challenge = await client.get("/paid")
+        assert challenge.status_code == 402
+        raw = json.loads(base64.b64decode(challenge.headers["payment-required"]))
+        requirements = [PaymentRequirements.model_validate(item) for item in raw["accepts"]]
+        first = next(item for item in requirements if item.network != "inflow:1")
+        selected = next(item for item in requirements if item.network == "inflow:1")
+
+        @create_payment_wrapper(resource, PaymentWrapperConfig(accepts=[first, selected]))
+        async def handler(args: dict[str, Any], extra: MCPToolContext) -> dict[str, Any]:
+            return {"content": []}
+
+        payload = PaymentPayload(accepted=selected, payload={"transactionId": "same-payment"})
+        # The async decorator types the inner handler, but its wrapper receives wire metadata.
+        wrapped = cast(
+            Callable[[dict[str, Any], dict[str, Any]], Awaitable[MCPToolResult]], handler
+        )
+        result = await wrapped(
+            {}, {"_meta": {MCP_PAYMENT_META_KEY: payload.model_dump(by_alias=True)}}
+        )
+        assert result.is_error
+        failure = json.loads(result.content[0]["text"])[MCP_PAYMENT_RESPONSE_META_KEY]
+        assert failure["network"] == selected.network
 
 
 @pytest.mark.parametrize(

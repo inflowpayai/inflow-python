@@ -764,10 +764,22 @@ async def test_bounded_wait_and_native_provider_timeout() -> None:
 
 @pytest.mark.parametrize("status", [200, 402, 307])
 async def test_upstream_http_payment_replay(status: int) -> None:
+    from x402.http import x402HTTPClient
     from x402.http.clients.httpx import x402AsyncTransport
 
     platform = Platform()
     requests: list[httpx.Request] = []
+    hooks: list[str] = []
+
+    def on_payment_required(context: Any) -> asyncio.Future[None]:
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def complete() -> None:
+            hooks.append(context.request_url)
+            future.set_result(None)
+
+        asyncio.get_running_loop().call_soon(complete)
+        return future
 
     async def merchant(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -782,6 +794,7 @@ async def test_upstream_http_payment_replay(status: int) -> None:
                         required().model_dump_json(by_alias=True).encode()
                     ).decode()
                 },
+                content=b"\xff",
             )
         payment = json.loads(base64.b64decode(request.headers["payment-signature"]))
         assert payment["payload"]["transactionId"] == "transaction"
@@ -796,7 +809,10 @@ async def test_upstream_http_payment_replay(status: int) -> None:
     async with (
         await buyer(platform) as client,
         httpx.AsyncClient(
-            transport=x402AsyncTransport(client, httpx.MockTransport(merchant)),
+            transport=x402AsyncTransport(
+                x402HTTPClient(client).on_payment_required(on_payment_required),
+                httpx.MockTransport(merchant),
+            ),
             follow_redirects=False,
         ) as http,
     ):
@@ -805,10 +821,12 @@ async def test_upstream_http_payment_replay(status: int) -> None:
         )
         assert response.status_code == status
     assert len(requests) == 2
+    assert hooks == [RESOURCE.url]
     assert sum(r.url.path == "/v1/transactions/x402" for r in platform.requests) == 1
 
 
-async def test_upstream_mcp_payment_flow() -> None:
+@pytest.mark.parametrize("paid", [False, True])
+async def test_upstream_mcp_payment_flow(paid: bool) -> None:
     from datetime import timedelta
 
     from mcp.types import CallToolResult
@@ -827,20 +845,54 @@ async def test_upstream_mcp_payment_flow() -> None:
         ) -> CallToolResult:
             assert name == "search" and arguments == {"query": "example"}
             calls.append(meta)
-            if meta is None:
+            if meta is None and paid:
                 return CallToolResult(
                     content=[],
                     isError=True,
                     structuredContent=required().model_dump(by_alias=True, exclude_none=True),
                 )
-            assert meta[MCP_PAYMENT_META_KEY]["payload"] == {"transactionId": "transaction"}
-            return CallToolResult(content=[], isError=False)
+            if paid:
+                assert meta is not None
+                assert meta[MCP_PAYMENT_META_KEY]["payload"] == {"transactionId": "transaction"}
+            return CallToolResult(content=[], isError=False, structuredContent={"hits": 1})
 
     async with await buyer(Platform()) as client:
         session = x402MCPSession(Session(), client)
         result = await session.call_tool("search", {"query": "example"})
-        assert result.payment_made and not result.is_error
-    assert len(calls) == 2
+        assert result.payment_made is paid and not result.is_error
+        assert result.structured_content == {"hits": 1}
+    assert len(calls) == (2 if paid else 1)
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"splits": [{"payTo": "second-recipient", "amount": "1"}]},
+        {"ataCreationRequired": True},
+    ],
+)
+async def test_managed_solana_does_not_authorize_unsupported_transfer_terms(
+    terms: dict[str, Any],
+) -> None:
+    platform = Platform()
+    solana = REQUIREMENT.model_copy(
+        update={"network": "solana:mainnet", "scheme": "exact", "extra": {}}
+    )
+    specialized = solana.model_copy(update={"extra": terms})
+    platform.supported = {
+        "kinds": [{"x402Version": 2, "network": solana.network, "scheme": "exact"}]
+    }
+    async with await buyer(platform) as client:
+        assert client.supports(solana)
+        assert client.supports(solana.model_copy(update={"extra": {"splits": []}}))
+        assert await client.select_inflow_requirement(required(specialized, solana)) == solana
+        with pytest.raises(X402PaymentError, match="cannot sign"):
+            await client.prepare(specialized, RESOURCE)
+        with pytest.raises(NoMatchingRequirementsError):
+            await client.create_payment_payload(required(specialized))
+    assert [request.url.path for request in platform.requests] == [
+        "/v1/transactions/x402-supported"
+    ]
 
 
 async def test_approved_creation_polls_again_without_interval_delay() -> None:

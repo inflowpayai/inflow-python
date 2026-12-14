@@ -177,6 +177,13 @@ class Buyer(x402Client):
         self._refresh = None
 
     def supports(self, requirement: PaymentRequirements) -> bool:
+        if requirement.network.startswith("solana:"):
+            # The platform signer builds one transfer and cannot create a recipient token account.
+            splits = requirement.extra.get("splits")
+            if (splits is not None and splits != []) or requirement.extra.get(
+                "ataCreationRequired"
+            ) is True:
+                return False
         return (
             not _is_circle_gateway(requirement)
             and requirement.extra.get("assetTransferMethod") != "permit2"

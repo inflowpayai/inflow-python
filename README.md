@@ -1297,6 +1297,9 @@ For Solana exact offers, seller configuration's matching supported capability
 supplies `extra.transactionVersions`. The SDK preserves that value and does not
 advertise version support when it is absent. The managed buyer forwards the
 selected requirement unchanged; the wallet service constructs the transaction.
+Managed signing does not accept Solana offers that split a payment across
+recipients or require creating a recipient token account. An application can
+register a compatible external-wallet scheme for those offers.
 
 Facilitator capabilities describe the payment schemes, networks, and extensions
 the facilitator supports. InFlow fetches these capabilities asynchronously during
