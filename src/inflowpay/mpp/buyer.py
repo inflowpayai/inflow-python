@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Self, TypedDict
 from urllib.parse import quote
@@ -13,7 +15,9 @@ from uuid import UUID
 
 import httpx
 from mpp import Challenge, Credential
+from mpp.client.spend import AssetLimit, Authorize
 from mpp.client.transport import PaymentTransport
+from mpp.errors import PaymentExpiredError
 from mpp.events import CHALLENGE_RECEIVED, EventDispatcher, EventPayload
 from mpp.runtime import ClientMethod, CredentialParams, OrderChallenges
 
@@ -35,7 +39,9 @@ from ._wire import (
 
 __all__ = [
     "BuyerMethod",
+    "ChallengePolicy",
     "MppMalformedCredentialError",
+    "MppPaymentDeclinedError",
     "MppPaymentExpiredError",
     "MppPaymentFailedError",
     "MppPaymentTimeoutError",
@@ -408,11 +414,42 @@ class BuyerMethod(ClientMethod):
             raise
 
 
+ChallengePolicy = Callable[[Challenge], bool | Awaitable[bool]]
+
+
+class MppPaymentDeclinedError(Exception):
+    """The application declined the selected offer before requesting a credential."""
+
+
+async def _check_policy(policy: ChallengePolicy, challenge: Challenge) -> None:
+    result = policy(deepcopy(challenge))
+    allowed = await result if inspect.isawaitable(result) else result
+    if allowed is False:
+        raise MppPaymentDeclinedError("Application declined the payment")
+    if allowed is not True:
+        raise TypeError("on_challenge must return a boolean")
+    if challenge.expires and datetime.fromisoformat(challenge.expires) <= datetime.now(UTC):
+        raise PaymentExpiredError(challenge.expires)
+
+
 class _PaymentEvents(EventDispatcher):
+    def __init__(self, on_challenge: ChallengePolicy | None = None) -> None:
+        super().__init__()
+        self._on_challenge = on_challenge
+
     async def emit(self, name: str, payload: EventPayload, *, first_result: bool = False) -> object:
+        # pympp catches listener errors and accepts credentials supplied by listeners.
+        challenge = payload.get("challenge")
+        if (
+            name == CHALLENGE_RECEIVED
+            and first_result
+            and self._on_challenge is not None
+            and isinstance(challenge, Challenge)
+        ):
+            await _check_policy(self._on_challenge, challenge)
         supplied: object = await super().emit(name, payload, first_result=first_result)
         if name == CHALLENGE_RECEIVED and first_result and supplied is None:
-            method, challenge = payload.get("method"), payload.get("challenge")
+            method = payload.get("method")
             if isinstance(method, BuyerMethod) and isinstance(challenge, Challenge):
                 # Supply the wire-preserving object before pympp reparses its serialization.
                 # Do not use a normal listener: its exceptions are swallowed, allowing a retry.
@@ -427,12 +464,17 @@ def payment_transport(
     *,
     inner: httpx.AsyncBaseTransport | None = None,
     order_challenges: OrderChallenges | None = None,
+    on_challenge: ChallengePolicy | None = None,
+    max_payment: Sequence[AssetLimit] | None = None,
+    authorize: Authorize | None = None,
 ) -> PaymentTransport:
     # pympp creates another credential on each retry. Limit automatic payment to one attempt.
     return PaymentTransport(
         methods=methods,
         inner=inner,
-        events=_PaymentEvents(),
+        events=_PaymentEvents(on_challenge),
+        max_payment=max_payment,
+        authorize=authorize,
         max_payment_retries=1,
         order_challenges=order_challenges,
     )

@@ -11,10 +11,10 @@ from mcp.types import CallToolResult
 from mpp.extensions.mcp import McpClient, McpToolResult
 from mpp.extensions.mcp.constants import META_CREDENTIAL
 from mpp.extensions.mcp.types import MCPChallenge, MCPCredential
-from mpp.runtime import ChallengeCandidate, ClientMethod
+from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams
 
 from ._wire import WireObject, object_value
-from .buyer import BuyerMethod
+from .buyer import BuyerMethod, ChallengePolicy, _check_policy
 
 __all__ = ["call_tool"]
 
@@ -41,12 +41,29 @@ def _candidate_terms(candidate: ChallengeCandidate) -> bytes:
     return _terms(MCPChallenge.from_core(challenge, challenge.realm, expires=challenge.expires))
 
 
+def _reviewed_method(method: BuyerMethod, policy: ChallengePolicy) -> ClientMethod:
+    # MCP can skip ordered candidates during realm checks. Review only the selected one.
+    async def create(params: CredentialParams) -> str:
+        await _check_policy(policy, params.challenge)
+        return await method.create_credential(params)
+
+    return ClientMethod(
+        method=method.method,
+        create_credential=create,
+        can_handle_challenge=method.can_handle_challenge,
+        can_handle_request=method.can_handle_request,
+        transaction_hash=method.transaction_hash,
+        spending_fee=method.spending_fee,
+    )
+
+
 async def call_tool(
     session: _Session,
     name: str,
     arguments: WireObject | None = None,
     *,
     methods: Sequence[BuyerMethod],
+    on_challenge: ChallengePolicy | None = None,
     timeout: float | None = None,
     meta: WireObject | None = None,
 ) -> McpToolResult:
@@ -96,5 +113,8 @@ async def call_tool(
             if candidate.method is paid_method and _candidate_terms(candidate) == paid
         ]
 
-    client = McpClient(PaidSession(), methods=methods, order_challenges=order)
+    selected_methods = (
+        methods if on_challenge is None else [_reviewed_method(m, on_challenge) for m in methods]
+    )
+    client = McpClient(PaidSession(), methods=selected_methods, order_challenges=order)
     return await client.call_tool(name, arguments, timeout=timeout, meta=meta)

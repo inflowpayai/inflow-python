@@ -998,17 +998,26 @@ async def test_mcp_guard_tracks_selected_credential_per_call() -> None:
         paths.append(challenge["id"])
         return httpx.Response(200, json=ready(challenge))
 
+    reviewed: list[str] = []
+
+    def review(challenge: Challenge) -> bool:
+        reviewed.append(challenge.id)
+        return True
+
     session = Session()
     options = ClientOptions(transport=httpx.MockTransport(platform))
     async with BuyerMethod(options) as buyer, BuyerMethod(options, method="tempo") as tempo:
 
         async def replacement() -> None:
             with pytest.raises(PaymentOutcomeUnknownError) as error:
-                await call_tool(session, "fresh", methods=[buyer, tempo])
+                await call_tool(session, "fresh", methods=[buyer, tempo], on_challenge=review)
             assert isinstance(error.value.__cause__, McpError)
 
-        await asyncio.gather(call_tool(session, "same", methods=[buyer, tempo]), replacement())
+        await asyncio.gather(
+            call_tool(session, "same", methods=[buyer, tempo], on_challenge=review), replacement()
+        )
 
+    assert sorted(reviewed) == ["fresh", "same"]
     assert sorted(paths) == ["fresh", "same"]
     assert calls["same"][1][META_CREDENTIAL] == calls["same"][2][META_CREDENTIAL]
     assert len(calls["fresh"]) == 2
