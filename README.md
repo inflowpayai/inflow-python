@@ -326,7 +326,7 @@ attempt limit regardless of the callback.
 | --- | --- |
 | Defaults: `method="inflow", intent="charge"` | Pay an InFlow charge using the rail advertised by the seller. |
 | `instrument_id="..."` | Select the funding instrument for an InFlow instrument-rail charge. |
-| `method="tempo"` | Ask InFlow to produce a Tempo charge credential. No local wallet is required. |
+| `method="tempo"` | Ask InFlow to pay a positive amount in Tempo base units. A zero charge requires an independently controlled wallet and trusted Seller realm. The shared treasury cannot prove an individual Buyer’s wallet ownership. |
 | `method="card", merchant={...}` | Obtain an encrypted Visa CARD credential using the primary linked instrument, or the supplied `instrument_id`. |
 | `intent="subscription"` | Purchase a subscription through the create-and-approve flow. |
 | `intent="subscription", subscription_id="..."` | Authorize access using that existing subscription and the current seller challenge; do not purchase another subscription. |
@@ -464,12 +464,18 @@ Buyer method, and retries the tool with payment metadata. InFlow charge,
 Tempo charge, and InFlow subscription methods use the same platform flow as HTTP.
 The subscription method's configured `subscription_id` determines whether it
 purchases a subscription or authorizes an existing one. The HTTP helper's retry
-setting does not configure MCP. The InFlow helper allows pympp to resend the same
-credential for the same challenge, up to pympp's three paid calls, but it does not
-start another payment for a replacement challenge. If the outcome is unknown,
-reconcile the first payment before trying again. Applications using pympp's
-`McpClient` directly get its retry policy instead; see
-[pympp #541](https://github.com/tempoxyz/pympp/issues/541).
+setting does not configure MCP. The InFlow helper permits one resend of the original
+credential only for an explicit request repeating the identical, unexpired challenge.
+Tempo hash and Zone credentials represent broadcast payments. The helper sends
+them once and preserves the credential and transaction hash for reconciliation
+if the seller requests payment again.
+A replacement offer, rejection or lost response cannot trigger a new purchase.
+A resend cannot guarantee the tool runs only once. If the outcome is unknown,
+reconcile the first payment before trying again. Calling pympp's `McpClient` directly
+can start another credential request for a replacement offer. A per-charge cap
+can allow both purchases. Use `inflowpay.mpp.mcp.call_tool` for the single-payment
+rule. [pympp #541](https://github.com/tempoxyz/pympp/issues/541) tracks separate
+controls for replacement payments and credential resends.
 Read the receipt from `result.receipt`; it preserves receipt extensions.
 
 ## MPP Seller

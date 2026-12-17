@@ -101,6 +101,8 @@ def test_subscription_does_not_silently_accept_charge_limits() -> None:
             {},
             False,
         ),
+        ("tempo", "0", {}, {}, False),
+        ("tempo", "1", {}, {}, True),
         ("tempo", "1", {"max_atomic_amount": 1, "currencies": [TOKEN]}, {}, True),
         ("tempo", "2", {"max_atomic_amount": 1, "currencies": [TOKEN]}, {}, False),
         ("tempo", "1", {"allowed_chain_ids": [42431]}, {"methodDetails": {"chainId": 42431}}, True),
@@ -156,8 +158,11 @@ async def test_limits_apply_to_selection_and_direct_creation(
     assert len(calls) == int(allowed)
 
 
-async def test_native_transport_selects_affordable_offer_and_snapshots_limits() -> None:
-    currencies = ["USD"]
+@pytest.mark.parametrize("method,first", [("inflow", "10"), ("tempo", "0")])
+async def test_native_transport_selects_affordable_offer_and_snapshots_limits(
+    method: str, first: str
+) -> None:
+    currencies = ["USD" if method == "inflow" else TOKEN]
     selected: list[str] = []
 
     def platform(request: httpx.Request) -> httpx.Response:
@@ -173,17 +178,19 @@ async def test_native_transport_selects_affordable_offer_and_snapshots_limits() 
             headers=[
                 (
                     "www-authenticate",
-                    to_pympp_challenge(
-                        {**wire("inflow", amount), "id": amount}
-                    ).to_www_authenticate("seller.example"),
+                    to_pympp_challenge({**wire(method, amount), "id": amount}).to_www_authenticate(
+                        "seller.example"
+                    ),
                 )
-                for amount in ("10", "1")
+                for amount in (first, "1")
             ],
         )
 
     async with BuyerMethod(
         ClientOptions(api_key="test", transport=httpx.MockTransport(platform)),
+        method=method,
         max_amount="1",
+        max_amount_decimals=6 if method == "tempo" else None,
         currencies=currencies,
     ) as buyer:
         currencies.clear()
