@@ -11,8 +11,10 @@ from typing import NotRequired, TypedDict, cast
 
 import httpx
 import pytest
+from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import McpError
-from mcp.types import CallToolResult, ErrorData
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import CallToolRequest, CallToolResult, ErrorData, ServerResult
 from mpp import Challenge
 from mpp.errors import PaymentOutcomeUnknownError
 from mpp.extensions.mcp import McpToolResult
@@ -944,7 +946,7 @@ async def test_actual_pympp_mcp_flow(kind: str, outcome: str) -> None:
     assert paths == [
         f"/v1/subscriptions/{ID}/authorize" if kind == "access" else "/v1/transactions/mpp"
     ]
-    assert len(calls) == {"platform-failure": 1, "retry-failure": 4}.get(outcome, 2)
+    assert len(calls) == {"platform-failure": 1, "retry-failure": 3}.get(outcome, 2)
     if len(calls) > 1:
         credential = calls[1][META_CREDENTIAL]
         assert isinstance(credential, dict)
@@ -986,7 +988,7 @@ async def test_mcp_guard_tracks_selected_credential_per_call() -> None:
                 await asyncio.wait_for(both_paid.wait(), 2)
                 # Keep the ID but change bound terms: an ID match alone is insufficient.
                 terms = charge["request"] if name == "same" else {"amount": "2", "currency": "USD"}
-                offers = [{**charge, "id": name, "request": terms, "description": "Updated"}]
+                offers = [{**charge, "id": name, "request": terms}]
             else:
                 return CallToolResult(content=[])
             raise McpError(
@@ -1021,3 +1023,166 @@ async def test_mcp_guard_tracks_selected_credential_per_call() -> None:
     assert sorted(paths) == ["fresh", "same"]
     assert calls["same"][1][META_CREDENTIAL] == calls["same"][2][META_CREDENTIAL]
     assert len(calls["fresh"]) == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "amount",
+        "recipient",
+        "expired",
+        "method",
+        "id",
+        "invalid",
+        "rejected",
+        "server",
+        "internal",
+    ],
+)
+async def test_mcp_paid_rounds(change: str) -> None:
+    server: Server = Server("seller")
+    offer = {**WIRE, "request": {"amount": "1", "currency": "USD"}}
+    paid = []
+    paths = []
+    calls = 0
+
+    async def tool(request: CallToolRequest) -> ServerResult:
+        nonlocal calls
+        calls += 1
+        meta = request.params.meta
+        if meta is not None:
+            paid.append(meta.model_dump()[META_CREDENTIAL])
+        updated = dict(offer)
+        code = -32042
+        data: dict[str, object] = {"challenges": [updated]}
+        if paid:
+            if change in ("amount", "recipient"):
+                updated["request"] = {"amount": "1", "currency": "USD", change: "2"}
+            elif change == "expired":
+                updated["expires"] = "2020-01-01T00:00:00Z"
+            elif change in ("method", "id"):
+                updated[change] = "alternative"
+            elif change == "invalid":
+                updated["id"] = "fresh"
+                data["problem"] = {"type": "https://paymentauth.org/problems/invalid-challenge"}
+            elif change == "rejected":
+                code = -32043
+            elif change == "server":
+                data["httpStatus"] = 500
+            elif change == "internal":
+                code = -32603
+        raise McpError(ErrorData(code=code, message="tool response", data=data))
+
+    def platform(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json=PENDING if len(paths) == 1 else ready())
+
+    server.request_handlers[CallToolRequest] = tool
+    async with (
+        create_connected_server_and_client_session(server) as session,
+        BuyerMethod(ClientOptions(transport=httpx.MockTransport(platform))) as buyer,
+    ):
+        with pytest.raises(PaymentOutcomeUnknownError) as failure:
+            await call_tool(session, "report", methods=[buyer])
+        assert failure.value.credential.payload["transactionId"] == "transaction"
+    assert paths == ["/v1/transactions/mpp", "/v1/transactions/transaction/mpp"]
+    assert calls == (3 if change == "same" else 2)
+    assert len(paid) == calls - 1
+    assert paid[0] == paid[-1]
+
+
+@pytest.mark.parametrize("loss", ["create", "poll", "paid"])
+async def test_mcp_transport_loss_never_restarts_payment(loss: str) -> None:
+    paths: list[str] = []
+    sends = 0
+
+    class Session:
+        async def call_tool(
+            self,
+            name: str,
+            arguments: WireObject | None = None,
+            *,
+            meta: WireObject | None = None,
+            read_timeout_seconds: timedelta | None = None,
+        ) -> CallToolResult:
+            nonlocal sends
+            if meta and META_CREDENTIAL in meta:
+                sends += 1
+                raise TimeoutError("paid response lost")
+            offer = {**WIRE, "request": {"amount": "1", "currency": "USD"}}
+            raise McpError(
+                ErrorData(
+                    code=-32042,
+                    message="pay",
+                    data={"challenges": [offer, {**offer, "id": "other"}]},
+                )
+            )
+
+    def platform(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(204)
+        if loss == ("create" if len(paths) == 1 else "poll"):
+            raise httpx.ReadError("lost")
+        return httpx.Response(200, json=PENDING if len(paths) == 1 else ready())
+
+    async with BuyerMethod(ClientOptions(transport=httpx.MockTransport(platform))) as buyer:
+        with pytest.raises(PaymentOutcomeUnknownError if loss == "paid" else InflowApiError):
+            await call_tool(Session(), "report", methods=[buyer])
+    assert paths.count("/v1/transactions/mpp") == 1
+    assert sends == int(loss == "paid")
+
+
+@pytest.mark.parametrize("kind", ["hash", "zone"])
+async def test_mcp_broadcast_credential_is_never_resent(kind: str) -> None:
+    server: Server = Server("seller")
+    offer: WireObject = {
+        **WIRE,
+        "method": "tempo",
+        "request": {
+            "amount": "1",
+            "currency": "0x" + "1" * 40,
+            "methodDetails": {"chainId": 4217, "supportedModes": ["push"]},
+        },
+    }
+    payload = {"type": kind, "hash": "0x" + "3" * 64, "transactionId": "transaction"}
+    paths = []
+    paid = []
+    reviewed = []
+
+    def review(challenge: Challenge) -> bool:
+        reviewed.append(challenge.id)
+        return True
+
+    async def tool(request: CallToolRequest) -> ServerResult:
+        meta = request.params.meta
+        if meta is not None:
+            paid.append(meta.model_dump()[META_CREDENTIAL]["payload"])
+        raise McpError(
+            ErrorData(code=-32042, message="Payment required", data={"challenges": [offer]})
+        )
+
+    def platform(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        credential = {
+            "challenge": json.loads(request.content)["challenge"],
+            "payload": payload,
+            "source": "did:pkh:eip155:4217:0x" + "2" * 40,
+        }
+        return httpx.Response(200, json={"state": "ready", "credential": encode(credential)})
+
+    server.request_handlers[CallToolRequest] = tool
+    async with (
+        create_connected_server_and_client_session(server) as session,
+        BuyerMethod(
+            ClientOptions(transport=httpx.MockTransport(platform)), method="tempo"
+        ) as buyer,
+    ):
+        with pytest.raises(PaymentOutcomeUnknownError) as failure:
+            await call_tool(session, "report", methods=[buyer], on_challenge=review)
+    assert reviewed == ["test"]
+    assert paths == ["/v1/transactions/mpp"]
+    assert paid == [payload]
+    assert failure.value.transaction_hash == payload["hash"]
+    assert failure.value.credential.payload == payload

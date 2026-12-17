@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import rfc8785
+from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult
+from mpp.errors import PaymentOutcomeUnknownError
 from mpp.extensions.mcp import McpClient, McpToolResult
-from mpp.extensions.mcp.constants import META_CREDENTIAL
-from mpp.extensions.mcp.types import MCPChallenge, MCPCredential
+from mpp.extensions.mcp.constants import CODE_PAYMENT_REQUIRED, META_CREDENTIAL
+from mpp.extensions.mcp.types import MCPCredential
 from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams
 
 from ._wire import WireObject, object_value
@@ -28,17 +30,6 @@ class _Session(Protocol):
         read_timeout_seconds: timedelta | None = None,
         meta: WireObject | None = None,
     ) -> CallToolResult: ...
-
-
-def _terms(challenge: MCPChallenge) -> bytes:
-    terms = challenge.to_dict()
-    terms.pop("description", None)
-    return rfc8785.dumps(terms)
-
-
-def _candidate_terms(candidate: ChallengeCandidate) -> bytes:
-    challenge = candidate.challenge
-    return _terms(MCPChallenge.from_core(challenge, challenge.realm, expires=challenge.expires))
 
 
 def _reviewed_method(method: BuyerMethod, policy: ChallengePolicy) -> ClientMethod:
@@ -68,9 +59,10 @@ async def call_tool(
     meta: WireObject | None = None,
 ) -> McpToolResult:
     """Pay for a tool call without automatically authorizing a replacement challenge."""
-    paid: bytes | None = None
     offered: Sequence[ChallengeCandidate] = ()
     paid_method: ClientMethod | None = None
+    paid: MCPCredential | None = None
+    allow_resend = False
 
     class PaidSession:
         async def call_tool(
@@ -81,40 +73,60 @@ async def call_tool(
             meta: WireObject | None = None,
             read_timeout_seconds: float | None = None,
         ) -> CallToolResult:
-            nonlocal paid, paid_method
-            if paid is None and meta is not None and META_CREDENTIAL in meta:
-                paid = _terms(
-                    MCPCredential.from_dict(object_value(meta[META_CREDENTIAL])).challenge
-                )
-                paid_method = next(
-                    (
-                        candidate.method
-                        for candidate in offered
-                        if _candidate_terms(candidate) == paid
-                    ),
-                    None,
-                )
+            nonlocal paid, paid_method, allow_resend
+            first_send = paid is None
+            if first_send and meta is not None and META_CREDENTIAL in meta:
+                paid = MCPCredential.from_dict(object_value(meta[META_CREDENTIAL]))
+                original = paid.challenge.to_core()
+                paid_method = next((c.method for c in offered if c.challenge == original), None)
+            allow_resend = False
             limit = (
                 timedelta(seconds=read_timeout_seconds)
                 if read_timeout_seconds is not None
                 else None
             )
-            return await session.call_tool(name, arguments, meta=meta, read_timeout_seconds=limit)
+            try:
+                return await session.call_tool(
+                    name, arguments, meta=meta, read_timeout_seconds=limit
+                )
+            except McpError as exc:
+                data = exc.error.data
+                if (
+                    first_send
+                    and paid is not None
+                    and paid.payload.get("type") not in ("hash", "zone")
+                    and exc.error.code == CODE_PAYMENT_REQUIRED
+                    and isinstance(data, dict)
+                ):
+                    allow_resend = (
+                        data.get("httpStatus", 402) == 402
+                        and "problem" not in data
+                        and "failure" not in data
+                        and rfc8785.dumps(data.get("challenges"))
+                        == rfc8785.dumps([paid.challenge.to_dict()])
+                    )
+                raise
 
     def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
         nonlocal offered
         if paid is None:
             offered = candidates
             return candidates
-        # pympp can skip candidates after ordering. Compare with the credential it sent.
+        expires = paid.challenge.expires
+        if not allow_resend or (expires and datetime.fromisoformat(expires) <= datetime.now(UTC)):
+            return []
         return [
             candidate
             for candidate in candidates
-            if candidate.method is paid_method and _candidate_terms(candidate) == paid
+            if candidate.method is paid_method and candidate.challenge == paid.challenge.to_core()
         ]
 
     selected_methods = (
         methods if on_challenge is None else [_reviewed_method(m, on_challenge) for m in methods]
     )
     client = McpClient(PaidSession(), methods=selected_methods, order_challenges=order)
-    return await client.call_tool(name, arguments, timeout=timeout, meta=meta)
+    try:
+        return await client.call_tool(name, arguments, timeout=timeout, meta=meta)
+    except PaymentOutcomeUnknownError as exc:
+        exc.credential = exc.credential or (paid and paid.to_core())
+        raise

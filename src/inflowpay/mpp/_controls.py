@@ -96,6 +96,8 @@ def controls(
             token_limit = _atomic(max_amount, decimals)
 
     def check(request: WireObject) -> None:
+        if method == "tempo" and request["amount"] == "0":
+            raise ValueError("Managed Tempo payments cannot prove wallet ownership")
         if currency_set is not None:
             currency = string(request.get("currency"))
             if (currency.lower() if method == "tempo" else currency) not in currency_set:
