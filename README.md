@@ -233,6 +233,64 @@ fields through pympp's request retry. Plain pympp `PaymentRuntime` and `McpClien
 rebuild credentials using fixed-field models and can drop additional credential
 fields and an empty `source`. Their normal payment payload is retained.
 
+### Check a selected offer before payment
+
+Pass the same optional `on_challenge` callback to `payment_transport` for HTTP or
+`inflowpay.mpp.mcp.call_tool` for MCP. For example, an application can avoid
+buying a report it already owns after filtering offers by the method's limits.
+This example assumes the seller supplies a stable report ID in `externalId`
+and the application tracks purchases from that seller in `purchased_report_ids`.
+Sellers can omit this field, so the example declines offers without a usable ID.
+
+```python
+from mpp import Challenge
+
+from inflowpay.mpp.buyer import payment_transport
+
+
+def allow_offer(offer: Challenge) -> bool:
+    report_id = offer.request.get("externalId")
+    if not isinstance(report_id, str) or not report_id.strip():
+        return False
+    return report_id not in purchased_report_ids
+
+
+transport = payment_transport([method], on_challenge=allow_offer)
+```
+
+Use `on_challenge` for decisions. In pympp 0.31.3, returning `False` or raising
+an exception from an `on_challenge_received` event listener can still allow
+credential creation. See [pympp issue #606](https://github.com/tempoxyz/pympp/issues/606).
+
+The callback receives a copy of the selected seller challenge. Buyer instrument,
+subscription and merchant options stay separate. Return a boolean directly or
+through an awaitable. Returning `True` continues through normal InFlow approval.
+Returning `False` raises `inflowpay.mpp.buyer.MppPaymentDeclinedError`. A callback
+exception propagates to the caller. Either refusal or failure stops the purchase
+without trying another offer, requesting a credential or sending a paid retry.
+Direct credential creation skips this callback and still enforces method limits.
+
+The callback can review a subscription purchase or access under an existing
+subscription. Future renewals run on the platform. Approval polling does not
+repeat the callback.
+
+### Optional HTTP spending controls
+
+`payment_transport` passes `max_payment` and `authorize` to pympp. Use a sequence of
+`mpp.client.spend.AssetLimit` values to cap individual charges by network and asset.
+The native `authorize(plan, context)` hook receives the payment requirement in
+`plan.requirement`. Raise an exception to refuse. Native spending checks run before
+`on_challenge` and reject subscription offers even when a challenge policy would allow them.
+
+If the first HTTP offer exceeds `max_payment`, pympp can pay a later offer within
+the limit. TypeScript's `mppx` stops instead. See [pympp #607](https://github.com/tempoxyz/pympp/issues/607).
+
+pympp 0.31.3 requires integer amounts for these controls. CARD uses cents and
+Tempo uses token base units. An InFlow USD price of `"1.01"` fails before
+`authorize`, while `"1"` counts as one raw unit. Use the method's `max_amount`
+and `currencies` for decimal InFlow prices. A per-charge limit cannot cap total
+spending across purchases.
+
 ### Select options for one request
 
 Pass `PaymentOptions` through HTTPX's `extensions` argument to override a buyer's
