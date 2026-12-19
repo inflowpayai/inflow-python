@@ -40,6 +40,7 @@ from ._payment import (
     response_object,
     validate_wait,
 )
+from ._solana import supports_transfer_terms
 
 __all__ = ["Buyer", "EncodedPayment", "PreparedPayment", "X402PaymentError"]
 
@@ -177,13 +178,6 @@ class Buyer(x402Client):
         self._refresh = None
 
     def supports(self, requirement: PaymentRequirements) -> bool:
-        if requirement.network.startswith("solana:"):
-            # The platform signer builds one transfer and cannot create a recipient token account.
-            splits = requirement.extra.get("splits")
-            if (splits is not None and splits != []) or requirement.extra.get(
-                "ataCreationRequired"
-            ) is True:
-                return False
         return (
             not _is_circle_gateway(requirement)
             and requirement.extra.get("assetTransferMethod") != "permit2"
@@ -191,6 +185,7 @@ class Buyer(x402Client):
                 kind.x402_version == 2
                 and kind.scheme == requirement.scheme
                 and kind.network == requirement.network
+                and supports_transfer_terms(requirement, kind)
                 for kind in self._supported.kinds
             )
         )

@@ -9,6 +9,7 @@ from examples import mpp_seller
 from fastapi import FastAPI, Request
 from mpp import Challenge, Credential, Receipt
 from mpp.errors import InvalidChallengeError
+from mpp.extensions.mcp import verify_or_challenge
 from mpp.server import Mpp, ServerMethod
 from mpp.server.decorator import pay
 from starlette.responses import JSONResponse
@@ -19,7 +20,7 @@ from mpp_support import validate
 from test_mpp_seller import CONFIG, PROBLEM, RECEIPT, Platform, options
 
 
-def platform() -> Platform:
+def platform(livemode: bool | None = None) -> Platform:
     result = Platform()
     config: WireObject = {
         **deepcopy(CONFIG),
@@ -29,6 +30,7 @@ def platform() -> Platform:
                 "supportedCurrencies": ["USD"],
                 "supportedIntents": ["charge"],
                 "methodDetails": {
+                    **({} if livemode is None else {"livemode": livemode}),
                     "networkId": "profile_test",
                     "paymentMethodTypes": ["card", "link"],
                 },
@@ -98,8 +100,9 @@ async def test_invalid_payload(payload: dict[str, object]) -> None:
     assert len(transport.requests) == 1
 
 
-async def test_stripe_example() -> None:
-    transport = platform()
+@pytest.mark.parametrize("livemode", [True, False, None])
+async def test_stripe_example(livemode: bool | None) -> None:
+    transport = platform(livemode)
     async with (
         mpp_seller.application(options(transport), "test-only", method="stripe") as app,
         httpx.AsyncClient(
@@ -112,6 +115,21 @@ async def test_stripe_example() -> None:
         terms = decode(challenge.request_b64)
         assert isinstance(terms, dict)
         assert terms["amount"] == "125"
+        assert isinstance(terms["methodDetails"], dict)
+        if livemode is None:
+            assert "livemode" not in terms["methodDetails"]
+        else:
+            assert terms["methodDetails"]["livemode"] is livemode
+
+
+@pytest.mark.parametrize("livemode", [True, False, None])
+async def test_stripe_mcp_challenge(livemode: bool | None) -> None:
+    async with await Seller.create(options(platform(livemode)), method="stripe") as seller:
+        server = Mpp(methods=[seller], realm="seller.example", secret_key="test-only-secret")
+        terms = seller.stripe_request({"amount": "1"})
+        result = await verify_or_challenge(server.charge(**terms), tool="report")
+        assert isinstance(result, list)
+        assert result[0].request["methodDetails"] == terms["methodDetails"]
 
 
 @pytest.mark.parametrize("method", ["stripe", "unknown"])
