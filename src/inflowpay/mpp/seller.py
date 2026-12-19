@@ -130,7 +130,10 @@ def _stripe_profile(config: WireObject) -> WireObject:
         or any(not isinstance(item, str) or not item.strip() for item in payment_types)
     ):
         raise MppSellerConfigurationError("Seller configuration does not enable Stripe charge")
-    return deepcopy({"networkId": network, "paymentMethodTypes": payment_types})
+    profile: WireObject = {"networkId": network, "paymentMethodTypes": deepcopy(payment_types)}
+    if isinstance(livemode := details.get("livemode"), bool):
+        profile["livemode"] = livemode
+    return profile
 
 
 def _text_length(value: str) -> int:

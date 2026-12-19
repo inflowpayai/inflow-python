@@ -1412,7 +1412,7 @@ requires-dist = [
     { name = "x402", marker = "extra == 'x402'", specifier = ">=2.28.0,<3" },
     { name = "x402", extras = ["evm"], marker = "extra == 'evm'", specifier = ">=2.28.0,<3" },
     { name = "x402", extras = ["mcp"], marker = "extra == 'mcp'", specifier = ">=2.28.0,<3" },
-    { name = "x402", extras = ["svm"], marker = "extra == 'svm'", specifier = ">=2.28.0,<3" },
+    { name = "x402", extras = ["svm"], marker = "extra == 'svm'", specifier = ">=2.31.0,<3" },
 ]
 provides-extras = ["evm", "fastapi", "mcp", "mpp", "svm", "tap", "x402"]
 

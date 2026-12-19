@@ -1360,10 +1360,12 @@ receipts.
 For Solana exact offers, seller configuration's matching supported capability
 supplies `extra.transactionVersions`. The SDK preserves that value and does not
 advertise version support when it is absent. The managed buyer forwards the
-selected requirement unchanged; the wallet service constructs the transaction.
-Managed signing does not accept Solana offers that split a payment across
-recipients or require creating a recipient token account. An application can
-register a compatible external-wallet scheme for those offers.
+selected requirement unchanged to the wallet service for signing. For split
+payments, the seller and managed buyer each require a matching x402 v2 exact
+capability for the Solana network. Each enforces its advertised `extra.maxSplits`
+limit, up to eight secondary recipients. All recipients must already have token
+accounts. If no managed offer qualifies, the buyer can use a compatible
+external-wallet scheme registered by the application.
 
 Facilitator capabilities describe the payment schemes, networks, and extensions
 the facilitator supports. InFlow fetches these capabilities asynchronously during

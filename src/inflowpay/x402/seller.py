@@ -22,6 +22,7 @@ from ._seller import (
     supports_upfront,
     upto_kind,
 )
+from ._solana import supports_transfer_terms
 
 __all__ = ["SchemeRegistration", "Seller", "SellerConfig"]
 
@@ -94,6 +95,8 @@ class _Passthrough:
         supported_kind: SupportedKind,
         extension_keys: list[str],
     ) -> PaymentRequirements:
+        if not supports_transfer_terms(requirements, supported_kind):
+            raise ValueError("Unsupported Solana transfer terms")
         return requirements.model_copy(deep=True)
 
 
