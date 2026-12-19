@@ -1425,7 +1425,7 @@ dev = [
     { name = "pytest-cov", specifier = "==7.1.0" },
     { name = "ruff", specifier = "==0.17.6" },
     { name = "twine", specifier = "==7.0.0" },
-    { name = "uvicorn", specifier = "==0.55.0" },
+    { name = "uvicorn", specifier = "==0.58.0" },
     { name = "x402", extras = ["extensions"], specifier = "==2.31.0" },
 ]
 
@@ -2365,16 +2365,16 @@ crypto = [
 
 [[package]]
 name = "pympp"
-version = "0.31.3"
+version = "0.31.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "rfc8785" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/93/43/b30bcb5577470951a932de315861981ee92da5531c45da84eb9cf4fc8f33/pympp-0.31.3.tar.gz", hash = "sha256:06d76c449ea088bd7fe8c59a749aa5c33664975724a1261092830d1e61f81928", size = 1242228, upload-time = "2026-12-13T02:16:55.528Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/29/0a/c5d96e4fa73716fb8971857fde9fb8e2387164dc25024c23fb729b759794/pympp-0.31.9.tar.gz", hash = "sha256:fd413940879add2e8f5e556f2ccb11ba5c2bdf5e2c0e5a25f94323811fb0b51d", size = 1269263, upload-time = "2026-12-15T20:42:39.104Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d3/96/1b5c68b03850a1695f1e295785f064072de354859f32ecb906e4cdca8d49/pympp-0.31.3-py3-none-any.whl", hash = "sha256:0ebb5cd565f2afeb2d1c0fc1861962b956bf058172867ea54a0fb64cd1481664", size = 581884, upload-time = "2026-12-13T02:16:54.089Z" },
+    { url = "https://files.pythonhosted.org/packages/23/d0/ead7976d338dcaa5dea104d66723211997d909fd3456c0f6951f22658b13/pympp-0.31.9-py3-none-any.whl", hash = "sha256:33c96596bfbfd24d7dab96bf7431ca44cca7390c9202665625626ff5fff5eced", size = 595215, upload-time = "2026-12-15T20:42:37.337Z" },
 ]
 
 [package.optional-dependencies]
@@ -3088,15 +3088,15 @@ wheels = [
 
 [[package]]
 name = "uvicorn"
-version = "0.55.0"
+version = "0.58.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "h11" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/60/32/ed1b49f4eca183639f1048bc48494c8e24386c865dce1357cd108d5871ea/uvicorn-0.55.0.tar.gz", hash = "sha256:b65ae5f0f30cdcbc26a104b93d7d19723aa5f46fec3915a6c247d5795449331c", size = 114540, upload-time = "2026-11-28T13:03:51.048Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/8f/89bff6f7703a2663a234374ee3ae9ec6b99815cb4cfbec2b9f78f781b749/uvicorn-0.58.0.tar.gz", hash = "sha256:fa388b2da85283ab6fe2d656cff2c5e067c510b10db907ef71b5903deca4c62f", size = 119380, upload-time = "2026-12-16T10:15:27.532Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d2/05/3f8e143f2180eb21ed5e28b3c319143960c797c68852744c4d9116480928/uvicorn-0.55.0-py3-none-any.whl", hash = "sha256:bee604c5af6e15fb0584913c632b222c09db1048c26fc05053203207c4b9e37d", size = 87457, upload-time = "2026-11-28T13:03:49.635Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/91/6f86d2781c752382f77f9b7f1dbbbaafd5172e9cc7b36a9804f99a0d9007/uvicorn-0.58.0-py3-none-any.whl", hash = "sha256:438461e63406d4d7688c70cfe5b83ac9bbb3dae0554e653fe4d154c64665603e", size = 89603, upload-time = "2026-12-16T10:15:26.102Z" },
 ]
 
 [[package]]
